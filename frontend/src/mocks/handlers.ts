@@ -20,6 +20,7 @@ export const handlers = [
           llm_rationale: 'Good match.',
           status: 'New',
           notes: '',
+          fits_me: false,
         },
       ],
     })
@@ -53,6 +54,14 @@ export const handlers = [
     })
   }),
 
+  http.patch('http://localhost:8000/jobs/:id/fits_me', async ({ request, params }) => {
+    const body = (await request.json()) as { fits_me: boolean }
+    return HttpResponse.json({
+      job_id: params.id,
+      fits_me: body.fits_me,
+    })
+  }),
+
   http.patch('http://localhost:8000/jobs/:id/notes', async ({ request, params }) => {
     const body = await request.json() as { notes: string }
     return HttpResponse.json({
@@ -63,7 +72,7 @@ export const handlers = [
   }),
 
   http.post('http://localhost:8000/jobs/fetch', () => {
-    return HttpResponse.json({ fetched: 48, new: 12, updated: 3, scored_pass1: 48, scored_pass2: 15 })
+    return HttpResponse.json({ status: 'started' }, { status: 202 })
   }),
 
   http.get('http://localhost:8000/fetch-runs', () => {
@@ -80,6 +89,7 @@ export const handlers = [
           scored_pass1: 97,
           scored_pass2: 20,
           source_stats: { adzuna: { new: 40, updated: 4 }, jooble: { new: 57, updated: 3 } },
+          source_stats: { adzuna: { new: 15, updated: 8 }, jooble: { new: 8, updated: 4 } },
           tokens_in: 7841,
           tokens_out: 591,
           cost_usd: 0.001531,

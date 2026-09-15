@@ -335,9 +335,11 @@ def _job_row(
     salary_max: int = 120_000,
     url: str = "https://example.com/1",
     date_fetched: str = "2026-08-26T14:00:00+00:00",
-    raw_score: float = 72.0,
+    date_posted: str | None = "2026-08-20T10:00:00+00:00",
+    raw_score: float | None = 72.0,
     llm_score: float | None = None,
     llm_rationale: str | None = None,
+    fits_me: bool = False,
 ) -> dict:
     return {
         "id": id,
@@ -349,11 +351,13 @@ def _job_row(
         "salary_max": salary_max,
         "url": url,
         "date_fetched": date_fetched,
+        "date_posted": date_posted,
         "raw_score": raw_score,
         "llm_score": llm_score,
         "llm_rationale": llm_rationale,
         "description": "Build great things.",
         "external_id": id,
+        "fits_me": fits_me,
     }
 
 
@@ -361,13 +365,14 @@ def _status_row(
     job_id: str,
     status: str = "New",
     notes: str = "",
+    history: list[dict] | None = None,
 ) -> dict:
     return {
         "id": f"ssss-{job_id}",
         "job_id": job_id,
         "status": status,
         "notes": notes,
-        "history": [],
+        "history": history if history is not None else [],
         "updated_at": "2026-08-26T14:00:00+00:00",
     }
 
@@ -448,6 +453,37 @@ def test_get_jobs_correct_field_shape():
     assert j["llm_rationale"] == "Great match."
     assert j["status"] == "Saved"
     assert j["notes"] == "follow up"
+    assert j["fits_me"] is False
+    assert j["status_history"] == []
+
+
+def test_get_jobs_includes_date_posted():
+    """GET /jobs includes date_posted in the JobOut for every row."""
+    job = _job_row(date_posted="2026-08-20T10:00:00+00:00")
+    mock_db = _make_jobs_mock_db([job])
+    app.dependency_overrides[get_db] = lambda: mock_db
+
+    client = TestClient(app)
+    response = client.get("/jobs/")
+
+    j = response.json()["jobs"][0]
+    assert j["date_posted"] == "2026-08-20T10:00:00Z"
+
+
+def test_get_jobs_date_posted_null_when_missing():
+    """A job row whose date_posted is NULL (existing row, or source that
+    omitted the field) serializes date_posted as JSON null, not an error."""
+    job = _job_row(date_posted=None)
+    mock_db = _make_jobs_mock_db([job])
+    app.dependency_overrides[get_db] = lambda: mock_db
+
+    client = TestClient(app)
+    response = client.get("/jobs/")
+
+    j = response.json()["jobs"][0]
+    assert j["date_posted"] is None
+    # date_fetched remains present and non-null — it's the fallback source.
+    assert j["date_fetched"] is not None
 
 
 def test_get_jobs_ordered_by_raw_score_desc():
@@ -702,3 +738,257 @@ def test_get_jobs_combined_filters():
     data = response.json()
     assert data["total"] == 1
     assert data["jobs"][0]["status"] == "Saved"
+
+
+def test_get_jobs_filter_fits_me_true():
+    """fits_me=true returns only jobs flagged as a fit."""
+    job_flagged = _job_row(id="aaaa0000-0000-0000-0000-000000000001", fits_me=True)
+
+    # DB-level filter — mock only returns the matching row, as the real query would.
+    mock_db = _make_jobs_mock_db([job_flagged])
+    app.dependency_overrides[get_db] = lambda: mock_db
+
+    client = TestClient(app)
+    response = client.get("/jobs/?fits_me=true")
+
+    assert response.status_code == 200
+    data = response.json()
+    assert data["total"] == 1
+    assert data["jobs"][0]["fits_me"] is True
+
+    job_chain = mock_db.table("job")
+    job_chain.eq.assert_called_once_with("fits_me", True)
+
+
+def test_get_jobs_filter_fits_me_false():
+    """fits_me=false returns only unflagged jobs."""
+    job_unflagged = _job_row(id="bbbb0000-0000-0000-0000-000000000002", fits_me=False)
+
+    mock_db = _make_jobs_mock_db([job_unflagged])
+    app.dependency_overrides[get_db] = lambda: mock_db
+
+    client = TestClient(app)
+    response = client.get("/jobs/?fits_me=false")
+
+    assert response.status_code == 200
+    data = response.json()
+    assert data["total"] == 1
+    assert data["jobs"][0]["fits_me"] is False
+
+    job_chain = mock_db.table("job")
+    job_chain.eq.assert_called_once_with("fits_me", False)
+
+
+def test_get_jobs_no_fits_me_param_returns_all_regardless_of_flag():
+    """Omitting fits_me returns every job regardless of the flag's value, and
+    does not apply an eq('fits_me', ...) filter at all."""
+    job_flagged = _job_row(id="aaaa0000-0000-0000-0000-000000000001", fits_me=True)
+    job_unflagged = _job_row(id="bbbb0000-0000-0000-0000-000000000002", fits_me=False)
+
+    mock_db = _make_jobs_mock_db([job_flagged, job_unflagged])
+    app.dependency_overrides[get_db] = lambda: mock_db
+
+    client = TestClient(app)
+    response = client.get("/jobs/")
+
+    assert response.status_code == 200
+    data = response.json()
+    assert data["total"] == 2
+    returned_flags = {j["id"]: j["fits_me"] for j in data["jobs"]}
+    assert returned_flags == {job_flagged["id"]: True, job_unflagged["id"]: False}
+
+    job_chain = mock_db.table("job")
+    job_chain.eq.assert_not_called()
+
+
+def test_get_jobs_fits_me_defaults_false_when_missing_from_row():
+    """If a job row lacks the fits_me column (e.g. migration not yet applied
+    in some environment), the router degrades to False instead of raising."""
+    job = _job_row()
+    del job["fits_me"]
+
+    mock_db = _make_jobs_mock_db([job])
+    app.dependency_overrides[get_db] = lambda: mock_db
+
+    client = TestClient(app)
+    response = client.get("/jobs/")
+
+    assert response.status_code == 200
+    j = response.json()["jobs"][0]
+    assert j["fits_me"] is False
+
+
+# ---------------------------------------------------------------------------
+# GET /jobs — raw_score IS NULL handling (issue #39)
+# ---------------------------------------------------------------------------
+
+
+def test_get_jobs_no_params_includes_unscored_rows():
+    """GET /jobs with no query params includes raw_score IS NULL rows,
+    and total reflects them too."""
+    job_scored = _job_row(id="aaaa0000-0000-0000-0000-000000000001", raw_score=72.0)
+    job_unscored = _job_row(id="bbbb0000-0000-0000-0000-000000000002", raw_score=None)
+
+    mock_db = _make_jobs_mock_db([job_scored, job_unscored])
+    app.dependency_overrides[get_db] = lambda: mock_db
+
+    client = TestClient(app)
+    response = client.get("/jobs/")
+
+    assert response.status_code == 200
+    data = response.json()
+    assert data["total"] == 2
+    returned_ids = {j["id"] for j in data["jobs"]}
+    assert returned_ids == {job_scored["id"], job_unscored["id"]}
+    # The null-score row must serialize as JSON null, no validation error.
+    unscored_out = next(j for j in data["jobs"] if j["id"] == job_unscored["id"])
+    assert unscored_out["raw_score"] is None
+
+    # No raw_score filter should have been applied at the DB level.
+    job_chain = mock_db.table("job")
+    job_chain.gte.assert_not_called()
+
+
+def test_get_jobs_explicit_min_score_zero_matches_omitted():
+    """min_score=0 (explicit) produces the same result set as omitting the
+    param entirely, for the same underlying data."""
+    job_scored = _job_row(id="aaaa0000-0000-0000-0000-000000000001", raw_score=72.0)
+    job_unscored = _job_row(id="bbbb0000-0000-0000-0000-000000000002", raw_score=None)
+
+    mock_db_default = _make_jobs_mock_db([job_scored, job_unscored])
+    app.dependency_overrides[get_db] = lambda: mock_db_default
+    client = TestClient(app)
+    default_response = client.get("/jobs/")
+
+    mock_db_explicit = _make_jobs_mock_db([job_scored, job_unscored])
+    app.dependency_overrides[get_db] = lambda: mock_db_explicit
+    explicit_response = client.get("/jobs/?min_score=0")
+
+    assert default_response.status_code == explicit_response.status_code == 200
+    default_data = default_response.json()
+    explicit_data = explicit_response.json()
+    assert default_data["total"] == explicit_data["total"] == 2
+    assert {j["id"] for j in default_data["jobs"]} == {j["id"] for j in explicit_data["jobs"]}
+
+    # Neither path should apply a raw_score gte filter.
+    mock_db_explicit.table("job").gte.assert_not_called()
+
+
+def test_get_jobs_filter_min_score_positive_excludes_unscored_row():
+    """min_score=<N> for N > 0 excludes raw_score IS NULL rows, even when
+    such a row is present in the underlying (mocked) data."""
+    job_high = _job_row(id="bbbb0000-0000-0000-0000-000000000002", raw_score=80.0)
+    # A real Postgrest `.gte("raw_score", 50)` filter would never return this
+    # row in the first place (NULL >= 50 is never true); the mock DB used
+    # here returns exactly what the DB-level filter would have produced.
+    mock_db = _make_jobs_mock_db([job_high])
+    app.dependency_overrides[get_db] = lambda: mock_db
+
+    client = TestClient(app)
+    response = client.get("/jobs/?min_score=50")
+
+    assert response.status_code == 200
+    data = response.json()
+    assert data["total"] == 1
+    assert data["jobs"][0]["id"] == job_high["id"]
+    job_chain = mock_db.table("job")
+    job_chain.gte.assert_called_once_with("raw_score", 50)
+
+
+def test_get_jobs_unscored_row_matches_other_filters_when_min_score_zero():
+    """Combining min_score=0 (or omitted) with other filters still returns
+    raw_score IS NULL rows that match those other filters."""
+    job_unscored_match = _job_row(
+        id="aaaa0000-0000-0000-0000-000000000001", source="adzuna", raw_score=None
+    )
+    # DB-level source filter already applied — mock only returns matching rows.
+    mock_db = _make_jobs_mock_db([job_unscored_match])
+    app.dependency_overrides[get_db] = lambda: mock_db
+
+    client = TestClient(app)
+    response = client.get("/jobs/?source=adzuna")
+
+    assert response.status_code == 200
+    data = response.json()
+    assert data["total"] == 1
+    assert data["jobs"][0]["raw_score"] is None
+    assert data["jobs"][0]["source"] == "adzuna"
+
+    job_chain = mock_db.table("job")
+    job_chain.gte.assert_not_called()
+    job_chain.eq.assert_called_once_with("source", "adzuna")
+
+
+def test_get_jobs_sort_treats_null_score_as_zero_and_does_not_crash():
+    """Unscored jobs (raw_score None) sort below all positively-scored jobs
+    and the sort does not raise when None and numeric scores are mixed."""
+    job_high = _job_row(id="aaaa0000-0000-0000-0000-000000000001", raw_score=90.0)
+    job_low = _job_row(id="bbbb0000-0000-0000-0000-000000000002", raw_score=10.0)
+    job_unscored = _job_row(id="cccc0000-0000-0000-0000-000000000003", raw_score=None)
+
+    mock_db = _make_jobs_mock_db([job_high, job_unscored, job_low])
+    app.dependency_overrides[get_db] = lambda: mock_db
+
+    client = TestClient(app)
+    response = client.get("/jobs/")
+
+    assert response.status_code == 200
+    ids = [j["id"] for j in response.json()["jobs"]]
+    assert ids == [job_high["id"], job_low["id"], job_unscored["id"]]
+
+
+# ---------------------------------------------------------------------------
+# GET /jobs — status_history (issue #40)
+# ---------------------------------------------------------------------------
+
+
+def test_get_jobs_status_history_empty_when_no_app_status_row():
+    """A job with no application_status row at all gets status_history=[]."""
+    job = _job_row()
+    mock_db = _make_jobs_mock_db([job], status_rows=[])
+    app.dependency_overrides[get_db] = lambda: mock_db
+
+    client = TestClient(app)
+    response = client.get("/jobs/")
+
+    assert response.status_code == 200
+    j = response.json()["jobs"][0]
+    assert j["status_history"] == []
+
+
+def test_get_jobs_status_history_empty_when_history_is_null():
+    """A job with an application_status row whose history is null/missing
+    gets status_history=[] rather than null or a 500."""
+    job = _job_row()
+    status_row = _status_row(job["id"], status="Saved")
+    status_row["history"] = None  # simulate a null/missing history column
+    mock_db = _make_jobs_mock_db([job], [status_row])
+    app.dependency_overrides[get_db] = lambda: mock_db
+
+    client = TestClient(app)
+    response = client.get("/jobs/")
+
+    assert response.status_code == 200
+    j = response.json()["jobs"][0]
+    assert j["status_history"] == []
+
+
+def test_get_jobs_status_history_matches_verbatim_in_order():
+    """A job with multiple tracked status changes returns status_history
+    matching application_status.history verbatim, oldest entry first."""
+    job = _job_row()
+    history = [
+        {"status": "New", "changed_at": "2026-08-24T09:00:00+00:00"},
+        {"status": "Saved", "changed_at": "2026-08-25T11:30:00+00:00"},
+        {"status": "Applied", "changed_at": "2026-08-26T14:22:00+00:00"},
+    ]
+    status_row = _status_row(job["id"], status="Applied", history=history)
+    mock_db = _make_jobs_mock_db([job], [status_row])
+    app.dependency_overrides[get_db] = lambda: mock_db
+
+    client = TestClient(app)
+    response = client.get("/jobs/")
+
+    assert response.status_code == 200
+    j = response.json()["jobs"][0]
+    assert j["status_history"] == history

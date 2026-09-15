@@ -9,7 +9,7 @@ from supabase import Client
 
 from app import pipeline
 from app.db import get_client, get_db
-from app.models import JobOut, JobsResponse, Profile
+from app.models import JobOut, JobsResponse, Profile, StatusHistoryEntry
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +34,7 @@ def list_jobs(
     source: Literal["adzuna", "jooble"] | None = Query(default=None),
     status: str | None = Query(default=None),
     since: date | None = Query(default=None),  # noqa: B008
+    fits_me: bool | None = Query(default=None),
     limit: int = Query(default=50, ge=0),
     offset: int = Query(default=0, ge=0),
     db: Client = Depends(get_db),  # noqa: B008
@@ -41,9 +42,17 @@ def list_jobs(
     """Return a paginated, filtered, scored-descending list of jobs.
 
     Filters applied server-side (DB level):
-    - ``min_score``: only jobs with raw_score >= min_score
+    - ``min_score``: only jobs with raw_score >= min_score. ``min_score=0``
+      (the default, and indistinguishable from an omitted param) applies no
+      raw_score filter at all, so unscored jobs (``raw_score IS NULL``) are
+      included alongside scored ones. Any ``min_score > 0`` applies a plain
+      ``.gte`` filter, which — per Postgres NULL comparison semantics —
+      naturally excludes ``raw_score IS NULL`` rows.
     - ``source``: only jobs from the given source
     - ``since``: only jobs fetched on or after the given date
+    - ``fits_me``: only jobs with the given fits_me flag; omitted means no
+      filtering on the flag (behavior unchanged from before this field
+      existed)
 
     Filters applied in Python (after merging application_status):
     - ``status``: filter by application status; "New" matches both explicit
@@ -56,13 +65,25 @@ def list_jobs(
     # ------------------------------------------------------------------
     # 1. Fetch jobs from DB with DB-level filters
     # ------------------------------------------------------------------
-    query = db.table(_JOB_TABLE).select("*").gte("raw_score", min_score)
+    query = db.table(_JOB_TABLE).select("*")
+
+    if min_score > 0:
+        # Explicit non-zero threshold: only jobs that demonstrated a score
+        # of at least min_score. NULL raw_score rows are excluded because
+        # `NULL >= N` is never true in Postgres.
+        query = query.gte("raw_score", min_score)
+    # else: min_score is 0 (explicit or omitted — indistinguishable per
+    # FastAPI's Query(default=0, ...)). Apply no raw_score filter, so both
+    # scored and unscored (raw_score IS NULL) rows come back.
 
     if source is not None:
         query = query.eq("source", source)
 
     if since is not None:
         query = query.gte("date_fetched", since.isoformat())
+
+    if fits_me is not None:
+        query = query.eq("fits_me", fits_me)
 
     job_result = query.execute()
     job_rows: list[dict[str, Any]] = [_row_to_dict(r) for r in (job_result.data or [])]
@@ -93,6 +114,9 @@ def list_jobs(
         job_notes = app_row["notes"] if app_row else _DEFAULT_NOTES
         job["status"] = job_status
         job["notes"] = job_notes
+        # Defensive default mirrors status.py's `if existing and existing.get("history")`
+        # handling — a missing row, or a row whose history is null/missing, yields [].
+        job["status_history"] = (app_row.get("history") if app_row else None) or []
 
         # Apply Python-level status filter
         if status is not None:
@@ -132,11 +156,17 @@ def list_jobs(
             salary_max=j.get("salary_max"),
             url=j.get("url"),
             date_fetched=j.get("date_fetched"),
+            date_posted=j.get("date_posted"),
             raw_score=j.get("raw_score"),
             llm_score=j.get("llm_score"),
             llm_rationale=j.get("llm_rationale"),
             status=j["status"],
             notes=j["notes"],
+            fits_me=j.get("fits_me", False),
+            status_history=[
+                StatusHistoryEntry(status=entry["status"], changed_at=entry["changed_at"])
+                for entry in j["status_history"]
+            ],
         )
         for j in page
     ]

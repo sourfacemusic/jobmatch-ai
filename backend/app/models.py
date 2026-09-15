@@ -6,6 +6,9 @@ from pydantic import BaseModel
 # Valid application status values
 ApplicationStatus = Literal["New", "Saved", "Applied", "Interviewing", "Rejected", "Offer"]
 
+# Valid fetch_run status values
+FetchRunStatus = Literal["running", "ok", "partial", "error"]
+
 
 class Profile(BaseModel):
     target_titles: list[str] = []
@@ -23,6 +26,13 @@ class ProfileInDB(Profile):
     id: str
 
 
+class StatusHistoryEntry(BaseModel):
+    """A single entry in the application status history."""
+
+    status: str
+    changed_at: str
+
+
 class JobOut(BaseModel):
     """A single job row merged with its application_status (if any)."""
 
@@ -35,11 +45,14 @@ class JobOut(BaseModel):
     salary_max: int | None
     url: str | None
     date_fetched: datetime | None
+    date_posted: datetime | None
     raw_score: float | None
     llm_score: float | None
     llm_rationale: str | None
     status: str
     notes: str
+    fits_me: bool
+    status_history: list[StatusHistoryEntry]
 
 
 class JobsResponse(BaseModel):
@@ -52,13 +65,6 @@ class JobsResponse(BaseModel):
 # ---------------------------------------------------------------------------
 # Status endpoint models
 # ---------------------------------------------------------------------------
-
-
-class StatusHistoryEntry(BaseModel):
-    """A single entry in the application status history."""
-
-    status: str
-    changed_at: str
 
 
 class StatusUpdateRequest(BaseModel):
@@ -90,6 +96,19 @@ class NotesUpdateResponse(BaseModel):
     updated_at: str
 
 
+class FitsMeUpdateRequest(BaseModel):
+    """Request body for PATCH /jobs/{id}/fits_me."""
+
+    fits_me: bool
+
+
+class FitsMeUpdateResponse(BaseModel):
+    """Response body for PATCH /jobs/{id}/fits_me."""
+
+    job_id: str
+    fits_me: bool
+
+
 # ---------------------------------------------------------------------------
 # Fetch runs endpoint models
 # ---------------------------------------------------------------------------
@@ -105,11 +124,25 @@ class FetchRunOut(BaseModel):
     updated_jobs: int | None = None
     scored_pass1: int | None = None
     scored_pass2: int | None = None
+    # Per-source stats keyed by source name (e.g. "adzuna", "jooble").
+    # Each value has the fixed shape {"retrieved": int, "new": int, "updated": int}:
+    #   - retrieved: raw listing count returned by that source before
+    #     normalization/dedup, independent of how many turned out new,
+    #     updated, or duplicate.
+    #   - new: number of listings from that source newly inserted.
+    #   - updated: number of listings from that source that updated an
+    #     existing row.
+    # Every source that was queried (profile.target_titles non-empty) gets
+    # an entry, even if it retrieved 0 listings, produced 0 new/updated
+    # jobs, or its fetch raised an exception (in which case its entry is
+    # {"retrieved": 0, "new": 0, "updated": 0}). When no fetch was
+    # attempted, this dict is empty. Typed as dict[str, object] rather than
+    # a nested model to keep the jsonb column's shape flexible.
     source_stats: dict[str, object] = {}
     tokens_in: int | None = None
     tokens_out: int | None = None
     cost_usd: float | None = None
-    status: str = "ok"
+    status: FetchRunStatus
     error_message: str | None = None
 
 

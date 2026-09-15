@@ -5,8 +5,10 @@ database connections. Async tests use asyncio.run() directly.
 """
 
 import asyncio
+from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import pytest
 from supabase import Client
 
 from app.pipeline import persist_jobs
@@ -17,7 +19,11 @@ from app.sources.normalize import Job
 # ---------------------------------------------------------------------------
 
 
-def _make_job(source: str = "adzuna", external_id: str = "abc123") -> Job:
+def _make_job(
+    source: str = "adzuna",
+    external_id: str = "abc123",
+    date_posted: datetime | None = None,
+) -> Job:
     return Job(
         source=source,
         external_id=external_id,
@@ -28,6 +34,7 @@ def _make_job(source: str = "adzuna", external_id: str = "abc123") -> Job:
         salary_max=120000,
         description="Build great things.",
         url="https://example.com/jobs/abc123",
+        date_posted=date_posted,
     )
 
 
@@ -242,6 +249,41 @@ def test_persist_jobs_sets_date_fetched_and_omits_score_fields() -> None:
     assert "raw_score" not in row_arg
     assert "llm_score" not in row_arg
     assert "llm_rationale" not in row_arg
+
+
+# ---------------------------------------------------------------------------
+# date_posted is threaded through the upsert as an ISO string, or None when
+# the normalized Job has no posting date (issue #52)
+# ---------------------------------------------------------------------------
+
+
+def test_persist_jobs_threads_date_posted_as_iso_string() -> None:
+    """A Job with a date_posted datetime is upserted with date_posted as an
+    ISO string, the same way date_fetched is converted."""
+    mock_db = _make_mock_db()
+    posted = datetime(2026, 8, 20, 10, 0, 0, tzinfo=UTC)
+    job = _make_job(date_posted=posted)
+
+    persist_jobs([job], mock_db)
+
+    chain = mock_db.table.return_value
+    row_arg = chain.upsert.call_args.args[0]
+
+    assert row_arg["date_posted"] == posted.isoformat()
+
+
+def test_persist_jobs_date_posted_none_stays_none() -> None:
+    """A Job with date_posted=None (source omitted the field) upserts
+    date_posted as None rather than a stringified 'None'."""
+    mock_db = _make_mock_db()
+    job = _make_job(date_posted=None)
+
+    persist_jobs([job], mock_db)
+
+    chain = mock_db.table.return_value
+    row_arg = chain.upsert.call_args.args[0]
+
+    assert row_arg["date_posted"] is None
 
 
 # ---------------------------------------------------------------------------
@@ -474,3 +516,290 @@ def test_pipeline_run_writes_fetch_run_row() -> None:
     assert result["tokens_out"] == 30
     expected_cost = round((150 * 0.15 + 30 * 0.60) / 1_000_000, 6)
     assert result["cost_usd"] == expected_cost
+
+
+# ---------------------------------------------------------------------------
+# source_stats shape — issue #42
+#
+# In all three tests below, ranked jobs are built with llm_score=None so
+# that step 8 never issues a "job" table .update() call. That leaves the
+# mocked chain's .update() call list containing exactly one call: the final
+# fetch_run stats update, whose first positional arg is the update payload
+# dict passed to db.table("fetch_run").update(...).
+# ---------------------------------------------------------------------------
+
+
+def _get_source_stats(mock_db: MagicMock) -> dict[str, object]:
+    """Extract source_stats from the fetch_run update payload captured on the
+    shared mock chain (see _make_mock_db — every db.table(...) call returns
+    the same chain object, so .update() calls from any table land here).
+    """
+    chain = mock_db.table.return_value
+    for call in chain.update.call_args_list:
+        payload = call.args[0]
+        if "source_stats" in payload:
+            return payload["source_stats"]
+    raise AssertionError("no fetch_run update call with source_stats found")
+
+
+def test_pipeline_source_stats_includes_zero_activity_source() -> None:
+    """A source with retrieved > 0 but 0 new/0 updated still appears in
+    source_stats (e.g. every raw listing was filtered out during
+    normalization, so persist_jobs never saw it).
+    """
+    job_a = _make_job("adzuna", "a1")
+    ranked_jobs = [_make_ranked_job(job_a, llm_score=None)]
+    rerank_result = RerankResult(jobs=ranked_jobs, tokens_in=0, tokens_out=0)
+    mock_db = _make_mock_db(existing_job_count=1)
+
+    persist_result = {
+        "new_total": 1,
+        "updated_total": 0,
+        "new": {"adzuna": 1},
+        "updated": {},
+    }
+
+    with (
+        patch("app.pipeline.adzuna.fetch_jobs", new=AsyncMock(return_value=[{"id": "a1"}])),
+        patch(
+            "app.pipeline.jooble.fetch_jobs",
+            new=AsyncMock(return_value=[{"id": "j1"}, {"id": "j2"}]),
+        ),
+        patch("app.pipeline.normalize_adzuna", return_value=job_a),
+        # Every raw Jooble listing is filtered out (e.g. too old) — retrieved
+        # is still 2, but nothing makes it into the normalized/persisted list.
+        patch("app.pipeline.normalize_jooble", return_value=None),
+        patch("app.pipeline.persist_jobs", return_value=persist_result),
+        patch("app.pipeline.pass1.score", return_value={"score": 72.0}),
+        patch("app.pipeline.pass2.rerank", return_value=rerank_result),
+    ):
+        from app.pipeline import run
+
+        asyncio.run(run(_SAMPLE_PROFILE, mock_db))
+
+    source_stats = _get_source_stats(mock_db)
+    assert source_stats["jooble"] == {"retrieved": 2, "new": 0, "updated": 0}
+    assert source_stats["adzuna"] == {"retrieved": 1, "new": 1, "updated": 0}
+
+
+def test_pipeline_source_stats_includes_failed_source() -> None:
+    """A source whose fetch raises still appears in source_stats as all-zero,
+    rather than being omitted (exercises _fetch_source's except branch).
+    """
+    job_a = _make_job("adzuna", "a1")
+    ranked_jobs = [_make_ranked_job(job_a, llm_score=None)]
+    rerank_result = RerankResult(jobs=ranked_jobs, tokens_in=0, tokens_out=0)
+    mock_db = _make_mock_db(existing_job_count=1)
+
+    persist_result = {
+        "new_total": 1,
+        "updated_total": 0,
+        "new": {"adzuna": 1},
+        "updated": {},
+    }
+
+    with (
+        patch("app.pipeline.adzuna.fetch_jobs", new=AsyncMock(return_value=[{"id": "a1"}])),
+        patch(
+            "app.pipeline.jooble.fetch_jobs",
+            new=AsyncMock(side_effect=RuntimeError("jooble is down")),
+        ),
+        patch("app.pipeline.normalize_adzuna", return_value=job_a),
+        patch("app.pipeline.persist_jobs", return_value=persist_result),
+        patch("app.pipeline.pass1.score", return_value={"score": 72.0}),
+        patch("app.pipeline.pass2.rerank", return_value=rerank_result),
+    ):
+        from app.pipeline import run
+
+        asyncio.run(run(_SAMPLE_PROFILE, mock_db))
+
+    source_stats = _get_source_stats(mock_db)
+    assert source_stats["jooble"] == {"retrieved": 0, "new": 0, "updated": 0}
+    assert source_stats["adzuna"] == {"retrieved": 1, "new": 1, "updated": 0}
+
+
+def test_pipeline_source_stats_retrieved_differs_from_new_on_dupes() -> None:
+    """retrieved counts raw listings before dedup, so it can exceed new+updated
+    when some retrieved listings are already-known duplicates that get
+    dropped entirely (only some become 'updated' rows).
+    """
+    job_a = _make_job("adzuna", "a1")
+    ranked_jobs = [_make_ranked_job(job_a, llm_score=None)]
+    rerank_result = RerankResult(jobs=ranked_jobs, tokens_in=0, tokens_out=0)
+    mock_db = _make_mock_db(existing_job_count=1)
+
+    # 5 raw listings retrieved from Adzuna; persist_jobs reports 2 new + 3
+    # updated (retrieved > new, and retrieved != new).
+    persist_result = {
+        "new_total": 2,
+        "updated_total": 3,
+        "new": {"adzuna": 2},
+        "updated": {"adzuna": 3},
+    }
+
+    with (
+        patch(
+            "app.pipeline.adzuna.fetch_jobs",
+            new=AsyncMock(
+                return_value=[{"id": f"a{i}"} for i in range(5)],
+            ),
+        ),
+        patch("app.pipeline.jooble.fetch_jobs", new=AsyncMock(return_value=[])),
+        patch("app.pipeline.normalize_adzuna", return_value=job_a),
+        patch("app.pipeline.persist_jobs", return_value=persist_result),
+        patch("app.pipeline.pass1.score", return_value={"score": 72.0}),
+        patch("app.pipeline.pass2.rerank", return_value=rerank_result),
+    ):
+        from app.pipeline import run
+
+        asyncio.run(run(_SAMPLE_PROFILE, mock_db))
+
+    source_stats = _get_source_stats(mock_db)
+    assert source_stats["adzuna"] == {"retrieved": 5, "new": 2, "updated": 3}
+    assert source_stats["adzuna"]["retrieved"] != source_stats["adzuna"]["new"]
+
+
+def test_pipeline_source_stats_empty_when_no_titles() -> None:
+    """When profile.target_titles is empty, no fetch is attempted and
+    source_stats stays {} — no synthetic entries for unqueried sources.
+    """
+    empty_profile = Profile(
+        target_titles=[],
+        skills=["Python"],
+        seniority="mid",
+        locations=["Toronto"],
+    )
+    rerank_result = RerankResult(jobs=[], tokens_in=0, tokens_out=0)
+    mock_db = _make_mock_db(existing_job_count=1)
+
+    with (
+        patch("app.pipeline.persist_jobs", return_value=_PERSIST_RESULT_1),
+        patch("app.pipeline.pass1.score", return_value={"score": 72.0}),
+        patch("app.pipeline.pass2.rerank", return_value=rerank_result),
+    ):
+        from app.pipeline import run
+
+        asyncio.run(run(empty_profile, mock_db))
+
+    source_stats = _get_source_stats(mock_db)
+    assert source_stats == {}
+
+
+# ---------------------------------------------------------------------------
+# fetch_run marked status="error" on unhandled exception — issue #44
+#
+# Distinct from status="partial" (per-source fetch failures handled inline
+# by _fetch_source, or Pass 2 misses) — this covers an exception that
+# escapes that handling entirely, e.g. a DB write failure in persist_jobs.
+# ---------------------------------------------------------------------------
+
+
+def test_pipeline_run_marks_fetch_run_error_on_unhandled_exception() -> None:
+    """An exception raised after run_id is obtained (e.g. persist_jobs failing)
+    must propagate to the caller AND update fetch_run with status="error",
+    a non-null completed_at, and error_message set — without any of the
+    "success" fields (fetched_total, source_stats, etc.) in that payload.
+    """
+    mock_db = _make_mock_db(existing_job_count=1)
+    boom = RuntimeError("persist_jobs blew up")
+
+    with (
+        patch("app.pipeline.adzuna.fetch_jobs", new=AsyncMock(return_value=[{"id": "a1"}])),
+        patch("app.pipeline.jooble.fetch_jobs", new=AsyncMock(return_value=[])),
+        patch("app.pipeline.normalize_adzuna", return_value=_make_job("adzuna", "a1")),
+        patch("app.pipeline.persist_jobs", side_effect=boom),
+    ):
+        from app.pipeline import run
+
+        with pytest.raises(RuntimeError, match="persist_jobs blew up"):
+            asyncio.run(run(_SAMPLE_PROFILE, mock_db))
+
+    chain = mock_db.table.return_value
+    error_payloads = [
+        call.args[0]
+        for call in chain.update.call_args_list
+        if call.args[0].get("status") == "error"
+    ]
+    assert len(error_payloads) == 1, "expected exactly one status='error' fetch_run update"
+    payload = error_payloads[0]
+
+    assert payload["status"] == "error"
+    assert payload["completed_at"]  # non-empty string
+    assert "persist_jobs blew up" in payload["error_message"]
+
+    # None of the success-path fields were guessed/partially written.
+    for field in (
+        "fetched_total",
+        "new_jobs",
+        "updated_jobs",
+        "scored_pass1",
+        "scored_pass2",
+        "source_stats",
+        "tokens_in",
+        "tokens_out",
+        "cost_usd",
+    ):
+        assert field not in payload
+
+
+# ---------------------------------------------------------------------------
+# fetch_run initial status="running" — issue #50
+#
+# Distinct from test_pipeline_run_writes_fetch_run_row (which only checks the
+# table was touched) and from the terminal-status tests above (which assert
+# the final UPDATE payload) — this asserts the INSERT payload itself, before
+# any work happens, carries status="running" rather than the stale "ok".
+# ---------------------------------------------------------------------------
+
+
+def test_pipeline_run_inserts_fetch_run_with_running_status() -> None:
+    """The Step 2 fetch_run INSERT payload must have status='running', not 'ok'."""
+    job_a = _make_job("adzuna", "a1")
+    ranked_jobs = [_make_ranked_job(job_a)]
+    rerank_result = RerankResult(jobs=ranked_jobs, tokens_in=150, tokens_out=30)
+    mock_db = _make_mock_db(existing_job_count=1)
+
+    with (
+        patch("app.pipeline.adzuna.fetch_jobs", new=AsyncMock(return_value=[{"id": "a1"}])),
+        patch("app.pipeline.jooble.fetch_jobs", new=AsyncMock(return_value=[])),
+        patch("app.pipeline.normalize_adzuna", return_value=job_a),
+        patch("app.pipeline.persist_jobs", return_value=_PERSIST_RESULT_1),
+        patch("app.pipeline.pass1.score", return_value={"score": 72.0}),
+        patch("app.pipeline.pass2.rerank", return_value=rerank_result),
+    ):
+        from app.pipeline import run
+
+        asyncio.run(run(_SAMPLE_PROFILE, mock_db))
+
+    chain = mock_db.table.return_value
+    insert_payloads = [call.args[0] for call in chain.insert.call_args_list]
+    assert len(insert_payloads) == 1, "expected exactly one fetch_run insert call"
+    assert insert_payloads[0]["status"] == "running"
+
+
+def test_pipeline_run_no_op_when_fetch_run_insert_failed() -> None:
+    """If the initial fetch_run insert itself fails to yield a run_id, the
+    exception still propagates but no fetch_run update is attempted — there
+    is no row to mark. This is a deliberate no-op, not a bug.
+    """
+    mock_db = _make_mock_db(existing_job_count=1)
+    # Force the fetch_run insert to return no data, so run_id stays None.
+    no_row_insert_result = MagicMock()
+    no_row_insert_result.data = []
+    chain = mock_db.table.return_value
+    chain.insert.side_effect = lambda *a, **kw: _make_insert_chain(no_row_insert_result)
+
+    boom = RuntimeError("persist_jobs blew up")
+
+    with (
+        patch("app.pipeline.adzuna.fetch_jobs", new=AsyncMock(return_value=[{"id": "a1"}])),
+        patch("app.pipeline.jooble.fetch_jobs", new=AsyncMock(return_value=[])),
+        patch("app.pipeline.normalize_adzuna", return_value=_make_job("adzuna", "a1")),
+        patch("app.pipeline.persist_jobs", side_effect=boom),
+    ):
+        from app.pipeline import run
+
+        with pytest.raises(RuntimeError, match="persist_jobs blew up"):
+            asyncio.run(run(_SAMPLE_PROFILE, mock_db))
+
+    assert chain.update.call_args_list == []

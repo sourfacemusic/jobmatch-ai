@@ -4,10 +4,13 @@ from datetime import UTC, datetime
 from typing import Any, cast
 
 from fastapi import APIRouter, Depends, HTTPException
+from postgrest.exceptions import APIError
 from supabase import Client
 
 from app.db import get_db
 from app.models import (
+    FitsMeUpdateRequest,
+    FitsMeUpdateResponse,
     NotesUpdateRequest,
     NotesUpdateResponse,
     StatusHistoryEntry,
@@ -32,8 +35,18 @@ def _now_iso() -> str:
 
 
 def _check_job_exists(job_id: str, db: Client) -> None:
-    """Raise 404 if job_id is not found in the job table."""
-    result = db.table(_JOB_TABLE).select("id").eq("id", job_id).execute()
+    """Raise 404 if job_id is not found in the job table.
+
+    ``job.id`` is a Postgres ``uuid`` column. A malformed (non-UUID-shaped)
+    job_id makes PostgREST reject the query outright, which the Supabase
+    client surfaces as ``postgrest.exceptions.APIError`` rather than an
+    empty result set. Treat that the same as "not found" so callers get a
+    404 instead of an unhandled 500.
+    """
+    try:
+        result = db.table(_JOB_TABLE).select("id").eq("id", job_id).execute()
+    except APIError:
+        raise HTTPException(status_code=404, detail=f"Job {job_id!r} not found") from None
     if not result.data:
         raise HTTPException(status_code=404, detail=f"Job {job_id!r} not found")
 
@@ -134,4 +147,34 @@ def update_notes(
         job_id=job_id,
         notes=body.notes,
         updated_at=now,
+    )
+
+
+@router.patch("/{job_id}/fits_me", response_model=FitsMeUpdateResponse)
+def update_fits_me(
+    job_id: str,
+    body: FitsMeUpdateRequest,
+    db: Client = Depends(get_db),  # noqa: B008
+) -> FitsMeUpdateResponse:
+    """Update the fits_me flag for a job.
+
+    Unlike ``status``/``notes`` (stored in the ``application_status`` table),
+    ``fits_me`` lives directly on the ``job`` row — this handler updates the
+    ``job`` table itself, not ``application_status``. It is a manual,
+    user-set annotation independent of the application-status tracking
+    pipeline.
+
+    Returns the updated fits_me value.
+
+    Raises:
+        404: The job_id does not exist in the job table.
+        422: The request body is missing fits_me or it is not a boolean.
+    """
+    _check_job_exists(job_id, db)
+
+    db.table(_JOB_TABLE).update({"fits_me": body.fits_me}).eq("id", job_id).execute()
+
+    return FitsMeUpdateResponse(
+        job_id=job_id,
+        fits_me=body.fits_me,
     )

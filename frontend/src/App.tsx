@@ -2,11 +2,23 @@ import { useState } from 'react'
 import Dashboard from './views/Dashboard/Dashboard'
 import FetchRuns from './views/FetchRuns/FetchRuns'
 import ProfileForm from './components/ProfileForm/ProfileForm'
+import AllJobs from './views/AllJobs/AllJobs'
+import Tracking from './views/Tracking/Tracking'
+import FetchRuns from './views/FetchRuns/FetchRuns'
 
 type View = 'dashboard' | 'fetch-runs' | 'profile'
+type View = 'matches' | 'all-jobs' | 'tracking' | 'fetch-runs' | 'profile'
+
+const TABS: { key: View; label: string }[] = [
+  { key: 'matches', label: 'Matches' },
+  { key: 'all-jobs', label: 'All Jobs' },
+  { key: 'tracking', label: 'Tracking' },
+  { key: 'fetch-runs', label: 'Fetch Runs' },
+  { key: 'profile', label: 'Profile' },
+]
 
 export default function App() {
-  const [view, setView] = useState<View>('dashboard')
+  const [view, setView] = useState<View>('matches')
 
   return (
     <div className="min-h-screen bg-slate-900 flex flex-col">
